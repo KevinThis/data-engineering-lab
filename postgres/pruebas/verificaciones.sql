@@ -54,3 +54,6 @@ ALTER COLUMN hash_archivo SET NOT NULL;
 ALTER TABLE raw.ventas_problemas
 ADD CONSTRAINT uq_ventas_problemas_archivo_fila
 UNIQUE (hash_archivo, source_row_number);
+
+----------------------------------------------------------------------------------------------
+
