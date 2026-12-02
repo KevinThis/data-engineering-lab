@@ -2,10 +2,12 @@
 Punto de entrada principal del pipeline
 """
 
+import hashlib
 import logging
 from pathlib import Path
 import psycopg
-import hashlib
+
+
 
 from src.config.logging_config import setup_logging
 from src.contracts.ventas_contract import REQUIRED_COLUMNS
@@ -13,14 +15,11 @@ from src.extract.csv_extractor import extract_csv
 from src.transform.ventas_transformer import transform_ventas
 from src.quality.ventas_quality import (diagnosticar_calidad_detallada, construir_vista_investigacion)
 from src.quality.ventas_policy import (aplicar_politica_calidad, separar_por_estado, preparar_aptos)
-from src.load.postgres_loader import (limpiar_ventas, cargar_ventas_aptas, cargar_ventas_problemas, conectar_postgres)
+from src.load.postgres_loader import (conectar_postgres, cargar_ventas_aptas, cargar_ventas_incremental, cargar_ventas_problemas, limpiar_ventas)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
 VENTAS_FILE = PROJECT_ROOT / "data" / "incoming" / "ventas.csv"
-# VENTAS_FILE = PROJECT_ROOT / "data" / "test_cases" / "ventas_cantidad_invalida.csv"
-
 logger = logging.getLogger(__name__)
 
 
@@ -30,28 +29,23 @@ def main(archivo: Path = VENTAS_FILE, modo_carga: str = "full") -> None:
     """
 
     setup_logging(PROJECT_ROOT)
-
     logger.info("Inicio del pipeline")
 
     try:
-        modo_carga = modo_carga.strip().lower()
-        if modo_carga not in ["full", "append"]:
+        if modo_carga not in ["full", "append","incremental"]:
             raise ValueError(
                 f"Modo de carga invalida: {modo_carga}. "
-                "Los valores permitidos son 'full' y 'append'"
             )
 
-        #Extracción
-        records = extract_csv(
-            archivo,
-            REQUIRED_COLUMNS
-        )
-
+        # Extraccion 
+        records = extract_csv(archivo,REQUIRED_COLUMNS)
         logger.info("Extracción Finalizada Correctamente")
 
+        # Identidad del contenido
         hash_archivo = hashlib.sha256(archivo.read_bytes()).hexdigest()
         logger.info("SHA256 del archivo: %s", hash_archivo)
         logger.info("Extracción finalizada correctamente.")
+        
         if records:
             df_ventas = transform_ventas(records)
             logger.info("Transformación inicial de ventas finalizada correctamente.")
@@ -97,13 +91,19 @@ def main(archivo: Path = VENTAS_FILE, modo_carga: str = "full") -> None:
                 len(df_revision_final)
             )
 
-            # Persistencia de las tres salidas en una sola transacción
-            # Una conexión: Un COMMIT o un ROLLBACK para las tres salidas
+            # Una conexion: Un COMMIT o un ROLLBACK para las tres salidas
             with conectar_postgres() as conexion:
                 if modo_carga == "full":
                     limpiar_ventas(conexion)
 
-                aptos_insertados = cargar_ventas_aptas(df_aptos_final, conexion)
+                if modo_carga == "incremental":
+                    resultado_incremental = cargar_ventas_incremental(
+                        df_aptos_final, conexion
+                    )
+                    aptos_insertados = resultado_incremental["afectados"]
+                else: 
+                    aptos_insertados = cargar_ventas_aptas(df_aptos_final, conexion)
+
                 rechazados_insertados = cargar_ventas_problemas(
                     df_rechazados_final,
                     conexion,
@@ -117,17 +117,42 @@ def main(archivo: Path = VENTAS_FILE, modo_carga: str = "full") -> None:
                     archivo_origen=archivo.name,
                     hash_archivo=hash_archivo
                 )
+            if modo_carga != "incremental":
+                aptos_omitidos = len(df_aptos_final) - aptos_insertados
+            
 
-            aptos_omitidos = len(df_aptos_final) - aptos_insertados
             rechazados_omitidos = len(df_rechazados_final) - rechazados_insertados
             revision_omitidos = len(df_revision_final) - revision_insertados
 
-            logger.info(
-                "Carga de Aptos: %s procesados, %s insertados y %s omitidos por duplicados",
-                len(df_aptos_final),
-                aptos_insertados, 
-                aptos_omitidos,
-            )
+            if modo_carga == "incremental":
+                logger.info(
+                    "persistencia incremental completada: %s aptos insertados, %s rechazados insertados y %s en revision insertados",
+                    resultado_incremental["afectados"],
+                    rechazados_insertados,
+                    revision_insertados
+                )
+            else:
+                logger.info(
+                    "persistencia completada: %s aptos, %s rechazados %s, y %s en revision inssertados",
+                    aptos_insertados,
+                    rechazados_insertados,
+                    revision_insertados,
+                )
+            
+            if modo_carga == "incremental":
+                logger.info(
+                    "Carga incremental de Aptos: %s procesados, %s afectados y %s sin cambios",
+                    len(df_aptos_final),
+                    resultado_incremental["afectados"],
+                    resultado_incremental["sin_cambios"],
+                )
+            else:
+                logger.info(
+                    "Carga de Aptos: %s procesados, %s insertados y %s omitidos por duplicados",
+                    len(df_aptos_final),
+                    aptos_insertados,
+                    aptos_omitidos,
+                )
 
 
             logger.info(
@@ -144,6 +169,7 @@ def main(archivo: Path = VENTAS_FILE, modo_carga: str = "full") -> None:
                 revision_omitidos,
             )
 
+
         else:
             logger.warning("El archivo fue extraido correctamente, pero no contiene registros")
 
@@ -152,11 +178,7 @@ def main(archivo: Path = VENTAS_FILE, modo_carga: str = "full") -> None:
         raise
 
     except ValueError as error:
-        logger.error("Error durante el procesamiento: %s", error)
-        raise
-
-    except ValueError as error:
-        logger.error("Error de estructura: %s", error)
+        logger.error("Error durante el procesamiento: %s",error)
         raise
 
     except psycopg.Error:
